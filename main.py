@@ -149,8 +149,8 @@ async def lifespan(app):
 
 app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 
-@app.get('/')
-@app.get('/status')
+@app.api_route("/", methods=["GET", "HEAD"])
+@app.api_route("/status", methods=["GET", "HEAD"])
 def status():
     return app.state.service.snapshot()
 
