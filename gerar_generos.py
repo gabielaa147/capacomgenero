@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
+import regex
 
 API = 'https://api.themoviedb.org/3'
 ATTR = re.compile(r'(?<![\w-])([\w-]+)\s*=\s*(?:"([^"\r\n]*)"|\'([^\'\r\n]*)\'|([^\s,]+))', re.I)
@@ -379,6 +380,51 @@ def change_group(line, group):
     return prefix + ',' + name + newline
 
 
+# Unicode emoji sequences, including flags, skin tones, keycaps and joined emoji.
+# Plain digits, # and * are not emoji unless followed by the keycap mark.
+CATEGORY_EMOJI = regex.compile(
+    r'[0-9#*]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Emoji_Presentation}\p{Emoji_Modifier}\p{Regional_Indicator}]|[\uFE0E\uFE0F\u200D\u20E3\U000E0020-\U000E007F]'
+)
+CATEGORY_EDGE = ' \t-|:–—−/·•_»«>＜>│┃'
+CATEGORY_PREFIX = re.compile(
+    r'^(?:[\[({]\s*)?(?:filmes?|s[eé]ries?)(?!\w)(?:\s*[\])}])?', re.I
+)
+
+
+def clean_category(group):
+    """Clean only group labels, never titles, URLs or classification inputs."""
+    cleaned = ' '.join(CATEGORY_EMOJI.sub(' ', group).split()).strip(CATEGORY_EDGE)
+    while True:
+        updated = CATEGORY_PREFIX.sub('', cleaned, count=1).strip(CATEGORY_EDGE)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned or ('Geral' if group.strip() else '')
+
+
+def original_group(lines):
+    prefix, _ = split_extinf(lines[0])
+    return attrs(prefix).get('group-title', '') or next((
+        line.strip().split(':', 1)[1].strip() for line in lines[1:-1]
+        if line.lstrip().upper().startswith('#EXTGRP:')), '')
+
+
+def write_group(dest, lines, group):
+    # Keep the EXTGRP directive consistent with group-title.
+    dest.write(change_group(lines[0], group))
+    for line in lines[1:]:
+        if line.lstrip().upper().startswith('#EXTGRP:'):
+            dest.write('#EXTGRP:' + group.replace('"', "'") + '\n')
+        else:
+            dest.write(line)
+    if not lines[-1].endswith('\n'):
+        dest.write('\n')
+
+
+def category_key(group):
+    return unicodedata.normalize('NFC', group).casefold()
+
+
 def entries(src):
     """Preserva cabeçalho, comentários e diretivas. Cada entrada termina na URL."""
     pending = None
@@ -412,10 +458,18 @@ def process(src, dest, api, cache, maps, mode='principal', keep=False, report_ev
         if stop_event is not None and stop_event.is_set():
             raise InterruptedError("Atualização interrompida")
         if url is None:
-            dest.writelines(lines)
+            for line in lines:
+                if line.lstrip().upper().startswith('#EXTGRP:'):
+                    dest.write('#EXTGRP:' + clean_category(line.split(':', 1)[1]) + '\n')
+                else:
+                    dest.write(line)
             continue
         stats['entrada'] += 1
         info = identify(lines[0], url, lines[1:-1])
+        original = original_group(lines)
+        cleaned_original = clean_category(original)
+        if cleaned_original != original:
+            stats['categorias_originais_limpas'] += 1
         names = []
         if info:
             k = ('strict:' if trusted_only else 'all:') + ('neon:' if use_neon else 'local:') + key_for(info)
@@ -462,30 +516,30 @@ def process(src, dest, api, cache, maps, mode='principal', keep=False, report_ev
                     lines[0] = renamed
                     stats['renomeados_etapa_7'] += 1
         if not info or not names:
-            dest.writelines(lines)
+            if original:
+                write_group(dest, lines, cleaned_original)
+            else:
+                dest.writelines(lines)
+                if not lines[-1].endswith('\n'):
+                    dest.write('\n')
             stats['preservados'] += 1
             if info:
                 stats['sem_genero'] += 1
             stats['saida'] += 1
         else:
-            if keep:
-                dest.writelines(lines)
-                if not lines[-1].endswith('\n'):
-                    dest.write('\n')
-                stats['saida'] += 1
             names = names[:1] if mode == 'principal' else names
-            prefix = 'Filmes' if info[0] == 'movie' else 'Séries'
-            for name in names:
-                group = f'{prefix} - {name}'
-                # Atualiza EXTGRP também, quando presente, para não conflitar com group-title.
-                dest.write(change_group(lines[0], group))
-                for line in lines[1:]:
-                    if line.upper().startswith('#EXTGRP:'):
-                        dest.write('#EXTGRP:' + group + '\n')
-                    else:
-                        dest.write(line)
-                if not lines[-1].endswith('\n'):
-                    dest.write('\n')
+            groups = []
+            if keep and cleaned_original:
+                groups.append(cleaned_original)
+            groups.extend(clean_category(name) for name in names)
+            # Avoid writing the same category twice for this entry. Different URLs
+            # and different input entries are never deduplicated globally.
+            unique = {}
+            for group in groups:
+                if group:
+                    unique[category_key(group)] = group
+            for group in unique.values():
+                write_group(dest, lines, group)
                 stats['saida'] += 1
             stats['classificados'] += 1
         if report_every and stats['entrada'] % report_every == 0:

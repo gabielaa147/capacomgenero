@@ -34,7 +34,7 @@ class Service:
         self.retry = int(os.getenv('RETRY_SECONDS','900'))
         self.delay = float(os.getenv('TMDB_DELAY','0'))
         self.mode = os.getenv('GENRE_MODE','todos').strip().lower()
-        self.keep = boolenv('KEEP_ORIGINAL_CATEGORIES')
+        self.keep = boolenv('KEEP_ORIGINAL_CATEGORIES', True)
         self.trusted = boolenv('TRUSTED_ONLY')
         self.use_neon = boolenv('REUSE_COVER_CACHE', True)
         self.ttl = int(os.getenv('GENRE_VALIDITY_DAYS','0'))
@@ -44,7 +44,7 @@ class Service:
             raise ValueError('Intervalos, validade ou GENRE_MODE inválidos')
         self.root = Path(os.getenv('DATA_DIR','data')).resolve()
         self.root.mkdir(parents=True,exist_ok=True)
-        fingerprint = hashlib.sha256(repr((self.source,self.mode,self.keep,self.trusted,self.use_neon)).encode()).hexdigest()[:20]
+        fingerprint = hashlib.sha256(repr(("category-clean-v1",self.source,self.mode,self.keep,self.trusted,self.use_neon)).encode()).hexdigest()[:20]
         self.out = self.root / f'playlist-{fingerprint}.m3u'
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -60,7 +60,7 @@ class Service:
     def snapshot(self):
         with self.lock:
             return {**self.state,'stats':dict(self.state['stats']),
-                        'ready':self.out.is_file(),'update_seconds':self.interval,'genre_mode':self.mode}
+                        'ready':self.out.is_file(),'update_seconds':self.interval,'genre_mode':self.mode,'keep_original_categories':self.keep}
 
     def refresh(self):
         self.update(updating=True,phase='downloading',last_attempt=int(time.time()),next_update_at=None,
@@ -149,8 +149,8 @@ async def lifespan(app):
 
 app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 
-@app.api_route("/", methods=["GET", "HEAD"])
-@app.api_route("/status", methods=["GET", "HEAD"])
+@app.api_route('/', methods=['GET', 'HEAD'])
+@app.api_route('/status', methods=['GET', 'HEAD'])
 def status():
     return app.state.service.snapshot()
 
